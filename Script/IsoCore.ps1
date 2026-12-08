@@ -5,7 +5,7 @@
 #   | |\__ \ (_) | |__| (_) | | |  __/
 #  |___|___/\___/ \____\___/|_|  \___|
 #                                     
-#  IsoCore v1.3.5
+#  IsoCore v1.3.6
 #  Author: SOFTMAXTER
 #
 #  DESCRIPTION:
@@ -18,7 +18,7 @@
 
 function Invoke-IsoCoreInternal {
 
-$script:IsoCore_Version = "1.3.5"
+$script:IsoCore_Version = "1.3.6"
 
 function Write-IsoCoreLog {
     [CmdletBinding()]
@@ -35,7 +35,7 @@ function Write-IsoCoreLog {
 
     try {
         $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-        "[$timestamp] [$LogLevel] - $Message" | Out-File -FilePath $script:IsoCore_logFile -Append -Encoding utf8
+        "[$timestamp] [$LogLevel] - $Message" | Out-File -LiteralPath $script:IsoCore_logFile -Append -Encoding utf8
     }
     catch {
         Write-Warning "No se pudo escribir en el archivo de log: $_"
@@ -59,7 +59,7 @@ if (-not $isAdministrator) {
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [System.Windows.Forms.MessageBox]::Show(
-            "IsoCore requiere permisos de Administrador para leer imagenes WIM/ESD, escribir archivos temporales y ejecutar oscdimg.exe.`n`nAbre AdminImagenOffline o este script mediante 'Ejecutar como administrador'.",
+            "IsoCore requiere permisos de Administrador para leer imagenes WIM/ESD, escribir archivos temporales y ejecutar oscdimg.exe.`n`nAbre IsoCore.exe o este script mediante 'Ejecutar como administrador'.",
             "IsoCore - Permisos requeridos",
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -73,8 +73,12 @@ if (-not $isAdministrator) {
 # 2. Inicializacion del sistema de Logs
 try {
     $scriptRoot    = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD.Path }
-    $parentDir     = Split-Path -Parent $scriptRoot
-    $script:IsoCore_logDir = Join-Path -Path $parentDir -ChildPath "Logs"
+    $baseDir       = if ([string]::Equals((Split-Path -Path $scriptRoot -Leaf), 'Script', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Split-Path -Parent $scriptRoot
+    } else {
+        $scriptRoot
+    }
+    $script:IsoCore_logDir = Join-Path -Path $baseDir -ChildPath "Logs"
 
     if (-not (Test-Path -LiteralPath $script:IsoCore_logDir)) {
         New-Item -Path $script:IsoCore_logDir -ItemType Directory -Force | Out-Null
@@ -120,7 +124,9 @@ function Show-IsoCoreGUI {
 
     $oscdimgPaths = @(
         (Join-Path -Path $projectRoot -ChildPath 'Tools\oscdimg.exe'),
-        "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe"
+        "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe",
+        "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\arm64\Oscdimg\oscdimg.exe",
+        "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\x86\Oscdimg\oscdimg.exe"
     )
 
     $oscdimgExe = $null
@@ -290,7 +296,8 @@ try {
     $oscdimgSignatureStatus = [string]$signature.Status
     if ($signature.SignerCertificate) { $oscdimgSigner = [string]$signature.SignerCertificate.Subject }
     $isTrustedMicrosoft = ($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and
-                          ($oscdimgSigner -match 'Microsoft')
+                          ($oscdimgSigner -match '(?i)(^|,\s*)CN=Microsoft\b') -and
+                          ($oscdimgSigner -match '(?i)(^|,\s*)O=Microsoft Corporation(,|$)')
     & Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: oscdimg SHA-256: $oscdimgHash | Firma: $oscdimgSignatureStatus | Firmante: $oscdimgSigner"
     if (-not $isTrustedMicrosoft) {
         $choice = [System.Windows.Forms.MessageBox]::Show(
@@ -358,6 +365,8 @@ namespace IsoCore
     $script:IsoCore_analysisDismResult  = $null
     $script:IsoCore_analysisQuickFingerprint = $null
     $script:IsoCore_analysisCancelled   = $false
+    $script:IsoCore_buildLabel          = $null
+    $script:IsoCore_buildInProgress     = $false
 
     # ------------------------------------------------------------------
     # 3. Construccion del formulario
@@ -828,7 +837,7 @@ $form.SuspendLayout()
 $form.Controls.Clear()
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
 $form.MaximizeBox = $true
-$form.MinimumSize = New-Object System.Drawing.Size(950, 860)
+$form.MinimumSize = New-Object System.Drawing.Size(920, 680)
 $form.ClientSize = New-Object System.Drawing.Size(1020, 760)
 $form.AutoScroll = $true
 
@@ -1111,7 +1120,16 @@ $loadImageInfoTab = {
             $infoModule = Import-Module -Name $candidate -Scope Local -Force -PassThru -ErrorAction Stop
             $factory = $infoModule.ExportedCommands['New-IsoCoreImageInfoTab']
             if ($null -eq $factory) { throw 'El modulo no exporta New-IsoCoreImageInfoTab.' }
-            $loadedPage = & $factory -Palette $palette -LogAction $imageInfoLogAction -LogDirectory $imageInfoLogDirectory -ErrorAction Stop
+            $tabArgs = @{
+                Palette      = $palette
+                LogAction    = $imageInfoLogAction
+                LogDirectory = $imageInfoLogDirectory
+                ErrorAction  = 'Stop'
+            }
+            if ($factory.Parameters.ContainsKey('AppVersion')) {
+                $tabArgs['AppVersion'] = $script:IsoCore_Version
+            }
+            $loadedPage = & $factory @tabArgs
             if ($loadedPage -isnot [System.Windows.Forms.TabPage]) {
                 throw 'El modulo no devolvio una pestaña valida.'
             }
@@ -1226,6 +1244,7 @@ $script:IsoCore_UpdateAnalysisState = {
 
 $script:IsoCore_SaveAnalysisCache = {
     if ($null -eq $script:IsoCore_analysisSizeResult -or $null -eq $script:IsoCore_analysisDismResult) { return }
+    if ($null -ne $script:IsoCore_analysisSizeResult.Error -or $null -ne $script:IsoCore_analysisDismResult.Error) { return }
     if ([string]::IsNullOrWhiteSpace([string]$script:IsoCore_analyzedSource)) { return }
     $key = (& $script:IsoCore_NormalizeDirectoryPath ([string]$script:IsoCore_analyzedSource)).ToUpperInvariant()
     $script:IsoCore_analysisCache[$key] = [pscustomobject]@{
@@ -1261,12 +1280,14 @@ $script:IsoCore_CancelAnalysis = {
 }
 
     $script:IsoCore_RestoreCompileUI = {
+        $script:IsoCore_buildInProgress = $false
         if ($null -ne $cdTimer -and -not $cdTimer.IsDisposed) { try { $cdTimer.Stop() } catch {} }
         if ($null -ne $picCD   -and -not $picCD.IsDisposed)   { $picCD.Visible = $false }
         if ($null -ne $btnCancel -and -not $btnCancel.IsDisposed) { $btnCancel.Visible = $false }
         if ($null -ne $btnMake -and -not $btnMake.IsDisposed) { & $script:IsoCore_UpdateActionLayout }
         if ($null -ne $form -and -not $form.IsDisposed) {
             $btnMake.Enabled  = $true
+            $btnSrc.Enabled   = $true
             $grpCfg.Enabled   = $true
             $grpAuto.Enabled  = $true
             $form.Cursor      = [System.Windows.Forms.Cursors]::Default
@@ -2004,7 +2025,8 @@ $script:IsoCore_TestIsoImage = {
         $cached = if ($script:IsoCore_analysisCache.ContainsKey($cacheKey)) { $script:IsoCore_analysisCache[$cacheKey] } else { $null }
         $cacheIsFresh = $cached -and $cached.SavedAt -and (((Get-Date) - [datetime]$cached.SavedAt).TotalMinutes -le 30)
         if ($cached -and -not $cacheIsFresh) { [void]$script:IsoCore_analysisCache.Remove($cacheKey); $cached = $null }
-        if ($cached -and $cached.QuickFingerprint -eq $quickInfo.Value) {
+        if ($cached -and $cached.QuickFingerprint -eq $quickInfo.Value -and
+            $null -eq $cached.SizeResult.Error -and $null -eq $cached.DismResult.Error) {
             $script:IsoCore_analysisSizeResult = $cached.SizeResult
             $script:IsoCore_analysisDismResult = $cached.DismResult
             $script:IsoCore_sourceSnapshot = $cached.Snapshot
@@ -2147,6 +2169,7 @@ $script:IsoCore_TestIsoImage = {
                 $lblValSrcSize.Text      = "• Tamaño carpeta origen: $strSz ($($res.Count) archivos | $($res.DirCount) directorios)"
                 $lblValSrcSize.ForeColor = $color
                 Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Tamaño carpeta origen: $strSz ($($res.Count) archivos | $($res.DirCount) directorios) | Reparse points: $($res.ReparsePointCount)."
+                & $script:IsoCore_UpdateDiskSpace $script:IsoCore_analyzedSource $txtDst.Text
                 & $script:IsoCore_SaveAnalysisCache
             }
             & $script:IsoCore_UpdateAnalysisState
@@ -2159,13 +2182,11 @@ $script:IsoCore_TestIsoImage = {
         $bootWimMeta = Join-Path $srcPath "sources\boot.wim"
         $swmInfoAnalysis = & $script:IsoCore_GetSwmSetInfo $srcPath $false
         $targetImage = $null
-        $metadataFromBootWim = $false
         if     (Test-Path -LiteralPath $installWim -PathType Leaf) { $targetImage = $installWim }
         elseif (Test-Path -LiteralPath $installEsd -PathType Leaf) { $targetImage = $installEsd }
         elseif ($swmInfoAnalysis.Exists -and $swmInfoAnalysis.Valid -and (Test-Path -LiteralPath $bootWimMeta -PathType Leaf)) {
-
             $targetImage = $bootWimMeta
-            $metadataFromBootWim = $true
+            Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Conjunto SWM detectado; leyendo arquitectura/idioma base desde sources\boot.wim."
         }
 
         if ($targetImage) {
@@ -2444,10 +2465,24 @@ $script:IsoCore_TestIsoImage = {
     $script:IsoCore_RegisterCreatedDirectory = {
         param([Parameter(Mandatory=$true)][string]$Path)
 
-        if (-not (Test-Path -LiteralPath $Path)) {
-            New-Item -Path $Path -ItemType Directory -Force -ErrorAction Stop | Out-Null
-            if (-not $script:IsoCore_injectedFiles.Contains($Path)) {
-                $script:IsoCore_injectedFiles.Add($Path)
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('\','/'))
+        if ([string]::IsNullOrWhiteSpace($full) -or (Test-Path -LiteralPath $full)) { return }
+
+        $missingDirs = New-Object System.Collections.Generic.List[string]
+        $cursor = $full
+        while (-not [string]::IsNullOrWhiteSpace($cursor) -and -not (Test-Path -LiteralPath $cursor)) {
+            $missingDirs.Add($cursor)
+            $parent = Split-Path -Parent $cursor
+            if ([string]::IsNullOrWhiteSpace($parent) -or [string]::Equals($parent, $cursor, [StringComparison]::OrdinalIgnoreCase)) { break }
+            $cursor = $parent
+        }
+
+        New-Item -Path $full -ItemType Directory -Force -ErrorAction Stop | Out-Null
+
+        for ($i = $missingDirs.Count - 1; $i -ge 0; $i--) {
+            $dirPath = $missingDirs[$i]
+            if (-not $script:IsoCore_injectedFiles.Contains($dirPath)) {
+                $script:IsoCore_injectedFiles.Add($dirPath)
             }
         }
     }
@@ -2655,7 +2690,7 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
     $tip.SetToolTip($txtDst,      "Ruta completa del archivo ISO que se generara (p. ej. C:\Output\Windows11.iso).")
     $tip.SetToolTip($btnDst,      "Elegir ruta y nombre del archivo ISO de salida.")
     $tip.SetToolTip($txtLabel,    "Maximo 32 caracteres. Solo A-Z, 0-9, guion y guion_bajo. Se genera con arquitectura e idioma predeterminado detectados.")
-    $tip.SetToolTip($lblValLang,  "Prioridad: DefaultLanguage/Language de DISM, lang.ini y, como respaldo, el primer idioma instalado.")
+    $tip.SetToolTip($lblValLang,  "Prioridad: sources\lang.ini, DefaultLanguage/Language de DISM y, como respaldo, el primer idioma instalado.")
     $tip.SetToolTip($txtUnattend, "Archivo XML de respuesta desatendida. Se copiara como autounattend.xml en la raiz de la ISO.")
     $tip.SetToolTip($btnUnattend, "Seleccionar archivo autounattend.xml.")
     $tip.SetToolTip($lnkWeb,      "Abre schneegans.de — generador online de archivos autounattend.xml para automatizacion OOBE.")
@@ -2712,6 +2747,7 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
     # 6. Logica principal — CREAR ISO BOOTEABLE
     # ------------------------------------------------------------------
     $btnMake.Add_Click({
+        if ($script:IsoCore_buildInProgress) { return }
         $src        = $txtSrc.Text
         $script:IsoCore_iso = $txtDst.Text
         $xmlPath    = $txtUnattend.Text
@@ -2731,6 +2767,9 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
 
         try {
             $src = [System.IO.Path]::GetFullPath($src)
+            if ($src -match '[#,]') {
+                throw "La ruta de la carpeta origen no puede contener '#' ni ',' porque oscdimg.exe los interpreta como delimitadores de arranque."
+            }
             $iso = [System.IO.Path]::GetFullPath($iso)
             if ([System.IO.Path]::GetExtension($iso) -ine '.iso') {
                 $iso = [System.IO.Path]::ChangeExtension($iso, '.iso')
@@ -2769,6 +2808,14 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
             return
         }
 
+        $script:IsoCore_buildInProgress = $true
+        $buildLaunched = $false
+        $btnMake.Enabled  = $false
+        $btnSrc.Enabled   = $false
+        $grpCfg.Enabled   = $false
+        $grpAuto.Enabled  = $false
+        $form.Cursor      = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
         $biosBoot          = Join-Path $src "boot\etfsboot.com"
         $uefiBootStandard  = Join-Path $src "efi\microsoft\boot\efisys.bin"
         $uefiBootNoPrompt  = Join-Path $src "efi\microsoft\boot\efisys_noprompt.bin"
@@ -2926,16 +2973,16 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
         Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Perfil de arranque resuelto: $bootProfile | Arquitectura: $detectedArch | BIOS: $biosDisponible | UEFI: $uefiDisponible | Imagen UEFI: $uefiBoot"
 
         $resolveReparsePoints = $false
-        if ($sourceMatchesAnalysis -and [int]$script:IsoCore_reparsePointCount -gt 0) {
+        if ([int]$currentSnapshot.ReparsePointCount -gt 0) {
             $linkChoice = [System.Windows.Forms.MessageBox]::Show(
-                "Se detectaron $($script:IsoCore_reparsePointCount) enlaces simbólicos o junctions en la fuente.`n`nSí: resolver sus destinos mediante -r.`nNo: conservar el comportamiento normal de oscdimg.`nCancelar: detener la compilación.`n`nAdvertencia: -r puede incorporar contenido ubicado fuera de la carpeta seleccionada.",
+                "Se detectaron $($currentSnapshot.ReparsePointCount) enlaces simbólicos o junctions en la fuente.`n`nSí: resolver sus destinos mediante -r.`nNo: conservar el comportamiento normal de oscdimg.`nCancelar: detener la compilación.`n`nAdvertencia: -r puede incorporar contenido ubicado fuera de la carpeta seleccionada.",
                 "Enlaces detectados en la fuente",
                 [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
                 [System.Windows.Forms.MessageBoxIcon]::Warning
             )
             if ($linkChoice -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
             $resolveReparsePoints = ($linkChoice -eq [System.Windows.Forms.DialogResult]::Yes)
-            Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Enlaces detectados: $($script:IsoCore_reparsePointCount) | Resolver con -r: $resolveReparsePoints"
+            Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Enlaces detectados: $($currentSnapshot.ReparsePointCount) | Resolver con -r: $resolveReparsePoints"
         }
 
         $bootWim = Join-Path $src "sources\boot.wim"
@@ -2980,59 +3027,6 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
         }
         $script:IsoCore_requireInstallImage = [bool]$hasInstallImage
 
-        try {
-            $dstQ = Split-Path -Qualifier $iso -ErrorAction SilentlyContinue
-            if ($dstQ) {
-                $drive = Get-PSDrive -Name $dstQ.TrimEnd(':') -ErrorAction SilentlyContinue
-                if ($drive) {
-                    $requiredBytes = 5GB
-                    if ([long]$currentSourceBytes -gt 0) {
-                        $requiredBytes = [long][math]::Ceiling(([double]$currentSourceBytes * 1.08) + 256MB)
-                    }
-                    $driveFormat = $null
-                    try {
-                        $driveRoot = [System.IO.Path]::GetPathRoot($iso)
-                        if (-not [string]::IsNullOrWhiteSpace($driveRoot)) {
-                            $driveInfo   = New-Object System.IO.DriveInfo($driveRoot)
-                            $driveFormat = $driveInfo.DriveFormat
-                        }
-                    } catch {}
-
-                    if ($driveFormat -eq 'FAT32' -and [long]$currentSourceBytes -ge 4GB) {
-                        Write-IsoCoreLog -LogLevel ERROR -Message "IsoCore: El destino usa FAT32 y la ISO estimada supera el limite de 4 GB por archivo."
-                        [System.Windows.Forms.MessageBox]::Show(
-                            "La unidad de destino usa FAT32, que no admite archivos de 4 GB o mas.`n`nSelecciona una unidad NTFS, exFAT o ReFS para guardar esta ISO.",
-                            "Destino FAT32 no compatible",
-                            'OK',
-                            'Error'
-                        ) | Out-Null
-                        return
-                    }
-                    if (-not [string]::IsNullOrWhiteSpace($driveFormat)) {
-                        Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Sistema de archivos del destino: $driveFormat."
-                    }
-
-                    if ($drive.Free -lt $requiredBytes) {
-                        $freeGB     = [math]::Round($drive.Free / 1GB, 1)
-                        $requiredGB = [math]::Round($requiredBytes / 1GB, 1)
-                        $proceed = [System.Windows.Forms.MessageBox]::Show(
-                            "Espacio libre en el destino: $freeGB GB`nEstimado requerido: $requiredGB GB`n`nLa compilacion puede fallar o dejar una salida parcial.`n`n¿Deseas continuar de todas formas?",
-                            "Espacio en Disco Insuficiente",
-                            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                            [System.Windows.Forms.MessageBoxIcon]::Warning
-                        )
-                        if ($proceed -eq [System.Windows.Forms.DialogResult]::No) {
-                            Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: El usuario cancelo la compilacion por espacio insuficiente ($freeGB GB libres; $requiredGB GB estimados)."
-                            return
-                        }
-                        Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Usuario acepto continuar con espacio limitado ($freeGB GB libres; $requiredGB GB estimados)."
-                    }
-                }
-            }
-        } catch {
-            Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: No se pudo validar el espacio del destino: $($_.Exception.Message)"
-        }
-
         $btnOpenFolder.Visible = $false
         $lblHashInfo.Text      = ""
         $lblHashInfo.ForeColor = $uiGreen
@@ -3052,7 +3046,20 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
                 return
             }
             try {
-                [xml]$unattendDocument = Get-Content -LiteralPath $xmlPath -Raw -ErrorAction Stop
+                $xmlStream = [System.IO.File]::OpenRead($xmlPath)
+                $xmlReader = $null
+                try {
+                    $xmlSettings = New-Object System.Xml.XmlReaderSettings
+                    $xmlSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+                    $xmlSettings.XmlResolver = $null
+                    $xmlReader = [System.Xml.XmlReader]::Create($xmlStream, $xmlSettings)
+                    $unattendDocument = New-Object System.Xml.XmlDocument
+                    $unattendDocument.XmlResolver = $null
+                    $unattendDocument.Load($xmlReader)
+                } finally {
+                    if ($null -ne $xmlReader) { $xmlReader.Dispose() }
+                    if ($null -ne $xmlStream) { $xmlStream.Dispose() }
+                }
                 if ($null -eq $unattendDocument.DocumentElement -or
                     $unattendDocument.DocumentElement.LocalName -ine 'unattend') {
                     throw "El elemento raiz del XML debe ser 'unattend'."
@@ -3089,31 +3096,7 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
             }
         }
 
-        $injectionDeltaBytes = 0L
-        foreach ($createdPath in @($script:IsoCore_injectedFiles)) {
-            if ($createdPath -and (Test-Path -LiteralPath $createdPath -PathType Leaf)) {
-                $injectionDeltaBytes += [long](Get-Item -LiteralPath $createdPath -Force).Length
-            }
-        }
-        foreach ($backupEntry in @($script:IsoCore_injectionBackups)) {
-            if ($backupEntry -and $backupEntry.Original -and $backupEntry.Backup -and
-                (Test-Path -LiteralPath $backupEntry.Original -PathType Leaf) -and
-                (Test-Path -LiteralPath $backupEntry.Backup -PathType Leaf)) {
-                $newLength = [long](Get-Item -LiteralPath $backupEntry.Original -Force).Length
-                $oldLength = [long](Get-Item -LiteralPath $backupEntry.Backup -Force).Length
-                $injectionDeltaBytes += ($newLength - $oldLength)
-            }
-        }
-        if ($injectionDeltaBytes -ne 0) {
-            $currentSourceBytes = [long][math]::Max(0, ([long]$currentSourceBytes + $injectionDeltaBytes))
-            Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Ajuste de tamano por inyecciones: $injectionDeltaBytes bytes | Tamano efectivo: $currentSourceBytes bytes."
-        }
-
-        # Bloquear controles y mostrar indicadores de actividad
-        $btnMake.Enabled      = $false
-        $grpCfg.Enabled       = $false
-        $grpAuto.Enabled      = $false
-        $form.Cursor          = [System.Windows.Forms.Cursors]::WaitCursor
+        # Indicadores visuales de actividad durante preparacion e inyeccion
         $pbMain.Value         = 0
         $lblPercent.Text      = "0 % completado"
         $lblPercent.ForeColor = $uiGreen
@@ -3123,9 +3106,6 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
         & $script:IsoCore_SetPhase "Iniciando compilacion..." ($uiCyan)
         $picCD.Visible = $true
         $cdTimer.Start()
-
-        $btnCancel.Visible = $true
-        & $script:IsoCore_UpdateActionLayout
 
         if ($chkMRP.Checked) {
             Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: El usuario habilito la inyeccion de MRP. Buscando archivo ZIP..."
@@ -3162,7 +3142,18 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
                     $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($mrpZipPath)
                     try {
                         $extractRootFull = [System.IO.Path]::GetFullPath($script:IsoCore_mrpExtractRoot).TrimEnd('\') + '\'
+                        $maxEntries = 10000
+                        $maxUncompressedBytes = 1073741824L
+                        $entryCount = 0
+                        $totalExtractedBytes = 0L
+                        $copyBuffer = New-Object byte[] 81920
+
                         foreach ($entry in $zipArchive.Entries) {
+                            $entryCount++
+                            if ($entryCount -gt $maxEntries) {
+                                throw "El paquete MRP supera el maximo permitido de $maxEntries entradas."
+                            }
+
                             $entryName = [string]$entry.FullName
                             if ([string]::IsNullOrWhiteSpace($entryName)) { continue }
 
@@ -3183,12 +3174,40 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
                             if ($unixType -eq 0xA000) {
                                 throw "El ZIP contiene un enlace simbolico no permitido: $entryName"
                             }
+
+                            $isDirectoryEntry = $entryName.EndsWith('/') -or $entryName.EndsWith('\') -or
+                                                ([string]::IsNullOrEmpty($entry.Name) -and ($entry.Length -eq 0))
+                            if ($isDirectoryEntry) {
+                                if (-not (Test-Path -LiteralPath $entryTarget)) {
+                                    New-Item -Path $entryTarget -ItemType Directory -Force -ErrorAction Stop | Out-Null
+                                }
+                                continue
+                            }
+
+                            $entryParent = Split-Path -Parent $entryTarget
+                            if ($entryParent -and -not (Test-Path -LiteralPath $entryParent)) {
+                                New-Item -Path $entryParent -ItemType Directory -Force -ErrorAction Stop | Out-Null
+                            }
+
+                            $inStream = $entry.Open()
+                            $outStream = $null
+                            try {
+                                $outStream = [System.IO.File]::Create($entryTarget)
+                                while (($bytesRead = $inStream.Read($copyBuffer, 0, $copyBuffer.Length)) -gt 0) {
+                                    $totalExtractedBytes += [long]$bytesRead
+                                    if ($totalExtractedBytes -gt $maxUncompressedBytes) {
+                                        throw "El paquete MRP descomprimido supera el limite de seguridad de 1 GB."
+                                    }
+                                    $outStream.Write($copyBuffer, 0, $bytesRead)
+                                }
+                            } finally {
+                                if ($null -ne $outStream) { $outStream.Dispose() }
+                                if ($null -ne $inStream) { $inStream.Dispose() }
+                            }
                         }
                     } finally {
                         if ($null -ne $zipArchive) { $zipArchive.Dispose() }
                     }
-
-                    Expand-Archive -LiteralPath $mrpZipPath -DestinationPath $script:IsoCore_mrpExtractRoot -Force -ErrorAction Stop
 
                     $reparseItem = Get-ChildItem -LiteralPath $script:IsoCore_mrpExtractRoot -Recurse -Force -ErrorAction Stop |
                                    Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 } |
@@ -3228,7 +3247,6 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
                         'Error'
                     ) | Out-Null
                     & $script:IsoCore_CleanupInjectedFiles
-                    & $script:IsoCore_RestoreCompileUI
                     return
                 }
             } else {
@@ -3240,14 +3258,92 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
                     'Warning'
                 ) | Out-Null
                 & $script:IsoCore_CleanupInjectedFiles
-                & $script:IsoCore_RestoreCompileUI
                 return
             }
         }
 
+        $injectionDeltaBytes = 0L
+        foreach ($createdPath in @($script:IsoCore_injectedFiles)) {
+            if ($createdPath -and (Test-Path -LiteralPath $createdPath -PathType Leaf)) {
+                $injectionDeltaBytes += [long](Get-Item -LiteralPath $createdPath -Force).Length
+            }
+        }
+        foreach ($backupEntry in @($script:IsoCore_injectionBackups)) {
+            if ($backupEntry -and $backupEntry.Original -and $backupEntry.Backup -and
+                (Test-Path -LiteralPath $backupEntry.Original -PathType Leaf) -and
+                (Test-Path -LiteralPath $backupEntry.Backup -PathType Leaf)) {
+                $newLength = [long](Get-Item -LiteralPath $backupEntry.Original -Force).Length
+                $oldLength = [long](Get-Item -LiteralPath $backupEntry.Backup -Force).Length
+                $injectionDeltaBytes += ($newLength - $oldLength)
+            }
+        }
+        if ($injectionDeltaBytes -ne 0) {
+            $currentSourceBytes = [math]::Max([long]0, ([long]$currentSourceBytes + [long]$injectionDeltaBytes))
+            Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Ajuste de tamano por inyecciones: $injectionDeltaBytes bytes | Tamano efectivo: $currentSourceBytes bytes."
+        }
+
+        try {
+            $dstQ = Split-Path -Qualifier $iso -ErrorAction SilentlyContinue
+            if ($dstQ) {
+                $drive = Get-PSDrive -Name $dstQ.TrimEnd(':') -ErrorAction SilentlyContinue
+                if ($drive) {
+                    $requiredBytes = 5GB
+                    if ([long]$currentSourceBytes -gt 0) {
+                        $requiredBytes = [long][math]::Ceiling(([double]$currentSourceBytes * 1.08) + 256MB)
+                    }
+                    $driveFormat = $null
+                    try {
+                        $driveRoot = [System.IO.Path]::GetPathRoot($iso)
+                        if (-not [string]::IsNullOrWhiteSpace($driveRoot)) {
+                            $driveInfo   = New-Object System.IO.DriveInfo($driveRoot)
+                            $driveFormat = $driveInfo.DriveFormat
+                        }
+                    } catch {}
+
+                    if ($driveFormat -eq 'FAT32' -and [long]$currentSourceBytes -ge 4GB) {
+                        Write-IsoCoreLog -LogLevel ERROR -Message "IsoCore: El destino usa FAT32 y la ISO estimada supera el limite de 4 GB por archivo."
+                        [System.Windows.Forms.MessageBox]::Show(
+                            "La unidad de destino usa FAT32, que no admite archivos de 4 GB o mas.`n`nSelecciona una unidad NTFS, exFAT o ReFS para guardar esta ISO.",
+                            "Destino FAT32 no compatible",
+                            'OK',
+                            'Error'
+                        ) | Out-Null
+                        & $script:IsoCore_CleanupInjectedFiles
+                        return
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($driveFormat)) {
+                        Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Sistema de archivos del destino: $driveFormat."
+                    }
+
+                    if ($drive.Free -lt $requiredBytes) {
+                        $freeGB     = [math]::Round($drive.Free / 1GB, 1)
+                        $requiredGB = [math]::Round($requiredBytes / 1GB, 1)
+                        $proceed = [System.Windows.Forms.MessageBox]::Show(
+                            "Espacio libre en el destino: $freeGB GB`nEstimado requerido: $requiredGB GB`n`nLa compilacion puede fallar o dejar una salida parcial.`n`n¿Deseas continuar de todas formas?",
+                            "Espacio en Disco Insuficiente",
+                            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                            [System.Windows.Forms.MessageBoxIcon]::Warning
+                        )
+                        if ($proceed -eq [System.Windows.Forms.DialogResult]::No) {
+                            Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: El usuario cancelo la compilacion por espacio insuficiente ($freeGB GB libres; $requiredGB GB estimados)."
+                            & $script:IsoCore_CleanupInjectedFiles
+                            return
+                        }
+                        Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Usuario acepto continuar con espacio limitado ($freeGB GB libres; $requiredGB GB estimados)."
+                    }
+                }
+            }
+        } catch {
+            Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: No se pudo validar el espacio del destino: $($_.Exception.Message)"
+        }
+
+        $btnCancel.Visible = $true
+        & $script:IsoCore_UpdateActionLayout
+
         $label = ($txtLabel.Text -replace '[^A-Za-z0-9_\-]', '_').ToUpper().Trim('_')
         if ($label.Length -eq 0)  { $label = "WINDOWS_CUSTOM" }
         if ($label.Length -gt 32) { $label = $label.Substring(0, 32) }
+        $script:IsoCore_buildLabel = $label
         if ($label -ne $txtLabel.Text.ToUpper()) {
             Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Etiqueta sanitizada (ISO 9660/UDF): '$($txtLabel.Text)' -> '$label'."
         } else {
@@ -3617,11 +3713,12 @@ $btnCancelAnalysis.Add_Click({ & $script:IsoCore_CancelAnalysis })
                                 $script:IsoCore_hashPS = $null; $script:IsoCore_hashRS = $null; $script:IsoCore_hashHandle = $null
                             }
 
-                            if ($script:IsoCore_lastBuildHash -and $script:IsoCore_lastBuildHash -notmatch '^ERROR') {
-                                Write-IsoCoreLog -LogLevel ACTION -Message "IsoCore: SHA-256 calculado: $script:IsoCore_lastBuildHash"
-                            } else {
-                                Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: Fallo el calculo del hash SHA-256: $script:IsoCore_lastBuildHash"
-                            }
+                            try {
+                                if ($script:IsoCore_lastBuildHash -and $script:IsoCore_lastBuildHash -notmatch '^ERROR') {
+                                    Write-IsoCoreLog -LogLevel ACTION -Message "IsoCore: SHA-256 calculado: $script:IsoCore_lastBuildHash"
+                                } else {
+                                    Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: Fallo el calculo del hash SHA-256: $script:IsoCore_lastBuildHash"
+                                }
 
 & $script:IsoCore_SetPhase 'Verificando estructura de la ISO generada...' ($uiCyan)
 $script:IsoCore_verificationResult = & $script:IsoCore_TestIsoImage `
@@ -3629,7 +3726,7 @@ $script:IsoCore_verificationResult = & $script:IsoCore_TestIsoImage `
     -BootProfile $script:IsoCore_buildBootProfile `
     -RequireInstallImage ([bool]$script:IsoCore_requireInstallImage) `
     -ExpectedFiles @($script:IsoCore_expectedIsoFiles) `
-    -ExpectedVolumeLabel $label
+    -ExpectedVolumeLabel $script:IsoCore_buildLabel
 $script:IsoCore_cleanLogBuilder.AppendLine('') | Out-Null
 $script:IsoCore_cleanLogBuilder.AppendLine('VALIDACION POST-BUILD:') | Out-Null
 foreach($check in @($script:IsoCore_verificationResult.Checks)) {
@@ -3649,12 +3746,12 @@ if (-not $hashOk -or -not $script:IsoCore_verificationResult.Valid) {
     $script:IsoCore_lastBuildLog = $script:IsoCore_cleanLogBuilder.ToString()
     & $script:IsoCore_FinalizeIsoOutput $false
     & $script:IsoCore_SetPhase 'La ISO no supero la verificacion; se restauro la salida anterior.' ([System.Drawing.Color]::Crimson)
+    & $script:IsoCore_DisposeIsoProcess $false
+    & $script:IsoCore_RestoreCompileUI
     [System.Windows.Forms.MessageBox]::Show(
         "La compilacion termino, pero la ISO no supero la verificacion final.`n`n$reason`n`nLa ISO parcial se elimino y se restauro la version anterior cuando existia.",
         'Verificacion ISO fallida', 'OK', 'Error'
     ) | Out-Null
-    & $script:IsoCore_DisposeIsoProcess $false
-    & $script:IsoCore_RestoreCompileUI
     return
 }
 $script:IsoCore_outputTransactionState = 'VERIFIED'
@@ -3692,7 +3789,7 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
                                 $logFileName = "ISO_Build_$timestamp.log"
                                 if ($null -ne $script:IsoCore_logDir) {
                                     $logPath = Join-Path $script:IsoCore_logDir $logFileName
-                                    $fullLogText | Out-File -FilePath $logPath -Encoding utf8 -Force
+                                    $fullLogText | Out-File -LiteralPath $logPath -Encoding utf8 -Force
                                     Write-IsoCoreLog -LogLevel ACTION -Message "IsoCore: Log de compilacion guardado en: $logPath"
                                 }
                             } catch {}
@@ -3756,13 +3853,28 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
                             if ($script:IsoCore_lastBuildHash -and $script:IsoCore_lastBuildHash -notmatch '^ERROR') {
                                 $msgSummary += "`n`nSHA-256:`n$script:IsoCore_lastBuildHash"
                             }
-                            [System.Windows.Forms.MessageBox]::Show($msgSummary, "ISO Creada con Exito", 'OK', 'Information')
-
-                            & $script:IsoCore_CleanupInjectedFiles
 
                             & $script:IsoCore_DisposeIsoProcess $false
-
                             & $script:IsoCore_RestoreCompileUI
+
+                            [System.Windows.Forms.MessageBox]::Show($msgSummary, "ISO Creada con Exito", 'OK', 'Information')
+                            } catch {
+                                $postBuildError = $_.Exception.Message
+                                Write-IsoCoreLog -LogLevel ERROR -Message "IsoCore: Error en la fase final post-hash: $postBuildError"
+                                if ($script:IsoCore_outputTransactionState -ne 'COMMITTED') {
+                                    & $script:IsoCore_FinalizeIsoOutput $false
+                                }
+                                & $script:IsoCore_CleanupInjectedFiles
+                                & $script:IsoCore_DisposeIsoProcess $true
+                                & $script:IsoCore_RestoreCompileUI
+                                & $script:IsoCore_SetPhase "Error en verificacion final: $postBuildError" ([System.Drawing.Color]::Crimson)
+                                [System.Windows.Forms.MessageBox]::Show(
+                                    "Ocurrio un error al finalizar o verificar la imagen ISO:`n`n$postBuildError",
+                                    "Error en fase final",
+                                    'OK',
+                                    'Error'
+                                ) | Out-Null
+                            }
                         })
                         $script:IsoCore_hashTimer.Start()
 
@@ -3817,7 +3929,8 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
                     }
 
                 } catch {
-                    Write-IsoCoreLog -LogLevel ERROR -Message "IsoCore: Error critico en el bucle de actualizacion de progreso: $($_.Exception.Message)"
+                    $criticalPollError = $_.Exception.Message
+                    Write-IsoCoreLog -LogLevel ERROR -Message "IsoCore: Error critico en el bucle de actualizacion de progreso: $criticalPollError"
                     if ($null -ne $script:IsoCore_pollTimer) {
                         try { $script:IsoCore_pollTimer.Stop(); $script:IsoCore_pollTimer.Dispose() } catch {}
                         $script:IsoCore_pollTimer = $null
@@ -3827,15 +3940,24 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
                         $script:IsoCore_buildDone = $null
                     }
                     & $script:IsoCore_DisposeIsoProcess $true
+                    [void](& $script:IsoCore_CaptureInterruptedBuildLog "ERROR CRITICO: $criticalPollError" 'ISO_Build_ERROR')
+                    $btnExportLog.Enabled = -not [string]::IsNullOrWhiteSpace($script:IsoCore_lastBuildLog)
                     & $script:IsoCore_CleanupInjectedFiles
                     & $script:IsoCore_FinalizeIsoOutput $false
-                    Write-Warning "pollTimer encontro un error critico: $($_.Exception.Message)`nStack: $($_.Exception.StackTrace)"
+                    & $script:IsoCore_SetPhase "Error critico durante la compilacion: $criticalPollError" ([System.Drawing.Color]::Crimson)
                     & $script:IsoCore_RestoreCompileUI
+                    [System.Windows.Forms.MessageBox]::Show(
+                        "Ocurrio un error critico durante el seguimiento de la compilacion:`n`n$criticalPollError",
+                        "Error critico de compilacion",
+                        'OK',
+                        'Error'
+                    ) | Out-Null
                 }
             }
 
             $script:IsoCore_pollTimer.Add_Tick($pollTickScript)
             $script:IsoCore_pollTimer.Start()
+            $buildLaunched = $true
 
         } catch {
             Write-IsoCoreLog -LogLevel ERROR -Message "IsoCore: Excepcion no controlada en el motor de compilacion: $($_.Exception.Message)"
@@ -3855,6 +3977,24 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
             & $script:IsoCore_FinalizeIsoOutput $false
             & $script:IsoCore_RestoreCompileUI
         }
+        } catch {
+            $preflightOrBuildError = $_.Exception.Message
+            Write-IsoCoreLog -LogLevel ERROR -Message "IsoCore: Error inesperado durante la preparacion o compilacion: $preflightOrBuildError"
+            & $script:IsoCore_CleanupInjectedFiles
+            & $script:IsoCore_FinalizeIsoOutput $false
+            & $script:IsoCore_RestoreCompileUI
+            & $script:IsoCore_SetPhase "Error: $preflightOrBuildError" ([System.Drawing.Color]::Crimson)
+            [System.Windows.Forms.MessageBox]::Show(
+                "No se pudo completar la preparacion o compilacion de la ISO:`n`n$preflightOrBuildError",
+                "Error de IsoCore",
+                'OK',
+                'Error'
+            ) | Out-Null
+        } finally {
+            if (-not $buildLaunched) {
+                & $script:IsoCore_RestoreCompileUI
+            }
+        }
     })
 
     # ------------------------------------------------------------------
@@ -3870,7 +4010,7 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
         $sfd.FileName = "IsoCore_Build_$(Get-Date -Format 'yyyyMMdd_HHmmss').txt"
         if ($sfd.ShowDialog() -eq 'OK') {
             try {
-                $script:IsoCore_lastBuildLog | Out-File -FilePath $sfd.FileName -Encoding utf8 -Force
+                $script:IsoCore_lastBuildLog | Out-File -LiteralPath $sfd.FileName -Encoding utf8 -Force
                 Write-IsoCoreLog -LogLevel ACTION -Message "IsoCore: Log exportado manualmente a: $($sfd.FileName)"
                 [System.Windows.Forms.MessageBox]::Show("Log exportado correctamente en:`n$($sfd.FileName)", "Log Exportado", 'OK', 'Information')
             } catch {
@@ -3916,10 +4056,20 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
         $script:IsoCore_sizePS    = $null; $script:IsoCore_dismPS    = $null
         $script:IsoCore_sizeRS    = $null; $script:IsoCore_dismRS    = $null
 
-        # Si hay compilacion activa, pedir confirmacion antes de abortar
-        if ($null -ne $script:IsoCore_isoProc -and -not $script:IsoCore_isoProc.HasExited) {
+        $isOscdimgRunning = ($null -ne $script:IsoCore_isoProc -and -not $script:IsoCore_isoProc.HasExited)
+        $isPostBuildActive = ($null -ne $script:IsoCore_hashTimer) -or
+                             ($null -ne $script:IsoCore_hashHandle -and -not $script:IsoCore_hashHandle.IsCompleted) -or
+                             ([bool]$script:IsoCore_outputTransactionStarted)
+
+        # Si hay compilacion o post-procesado activo, pedir confirmacion antes de abortar
+        if ($isOscdimgRunning -or $isPostBuildActive) {
+            $closePrompt = if ($isOscdimgRunning) {
+                "La ISO se esta compilando en este momento.`nSi sales ahora, la operacion se cancelara, se eliminara la salida parcial y se restaurara la version anterior cuando corresponda.`n`n¿Deseas forzar la salida?"
+            } else {
+                "Se esta calculando el hash SHA-256 o verificando la ISO generada.`nSi sales ahora, la transaccion se revertira, se eliminara la nueva ISO sin confirmar y se restaurara la version anterior si existia.`n`n¿Deseas salir igualmente?"
+            }
             $res = [System.Windows.Forms.MessageBox]::Show(
-                "La ISO se esta compilando en este momento.`nSi sales ahora, la operacion se cancelara, se eliminara la salida parcial y se restaurara la version anterior cuando corresponda.`n`n¿Deseas forzar la salida?",
+                $closePrompt,
                 "Advertencia de Interrupcion",
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -3927,7 +4077,7 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
             if ($res -eq 'No') {
                 $e.Cancel = $true
             } else {
-                Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: El usuario forzo el cierre de la aplicacion durante la compilacion."
+                Write-IsoCoreLog -LogLevel WARN -Message "IsoCore: El usuario forzo el cierre de la aplicacion durante la compilacion o verificacion."
 
                 if ($null -ne $script:IsoCore_pollTimer) {
                     try { $script:IsoCore_pollTimer.Stop(); $script:IsoCore_pollTimer.Dispose() } catch {}
@@ -3976,7 +4126,9 @@ Write-IsoCoreLog -LogLevel ACTION -Message 'IsoCore: ISO verificada y transaccio
             & $script:IsoCore_CleanupInjectedFiles
             & $script:IsoCore_FinalizeIsoOutput $false
 
-            # Liberar ToolTip solo cuando el cierre realmente continuara.
+            # Liberar ToolTip y Timer solo cuando el cierre realmente continuara.
+            if ($null -ne $cdTimer -and -not $cdTimer.IsDisposed) { try { $cdTimer.Stop(); $cdTimer.Dispose() } catch {} }
+            if ($null -ne $uiToolTip -and -not $uiToolTip.IsDisposed) { try { $uiToolTip.Dispose() } catch {} }
             if ($null -ne $tip -and -not $tip.IsDisposed) { try { $tip.Dispose() } catch {} }
             Write-IsoCoreLog -LogLevel INFO -Message "IsoCore: Sesion finalizada. Formulario cerrado por el usuario."
         }

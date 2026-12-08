@@ -1,4 +1,4 @@
-﻿# IsoCore.ImageInfo - Windows PowerShell 5.1; UTF-8 con BOM.
+﻿# IsoCore.ImageInfo v1.3.6 - Windows PowerShell 5.1; UTF-8 con BOM.
 $script:IsoInfoModulePath = $PSCommandPath
 
 function Get-IsoInfoProperty {
@@ -109,6 +109,7 @@ function New-IsoInfoLogSession {
     if ($null -ne $Shared -and $Shared.LogPath -and $Shared.DiagnosticPath) {
         return [pscustomobject]@{ LogPath = $Shared.LogPath; DiagnosticPath = $Shared.DiagnosticPath }
     }
+    $appVersion = if ($null -ne $Shared -and $Shared.AppVersion) { [string]$Shared.AppVersion } else { '1.3.5' }
     $directory = if ($null -ne $Shared) { [string]$Shared.LogDirectory } else { '' }
     if ([string]::IsNullOrWhiteSpace($directory)) {
         $appFolder = Split-Path -Parent $script:IsoInfoModulePath
@@ -125,7 +126,7 @@ function New-IsoInfoLogSession {
         # Comprobar escritura antes de iniciar DISM; no volver al log de Windows.
         $stream = [IO.File]::Open($logPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
         $stream.Dispose()
-        $text = "IsoCore 1.3.8 - $Operation`r`nInicio UTC: $([datetime]::UtcNow.ToString('o'))`r`nArchivo: $ImagePath`r`nRegistro DISM: $logPath`r`n"
+        $text = "IsoCore $appVersion - $Operation`r`nInicio UTC: $([datetime]::UtcNow.ToString('o'))`r`nArchivo: $ImagePath`r`nRegistro DISM: $logPath`r`n"
         [IO.File]::WriteAllText($diagnosticPath,$text,(New-Object Text.UTF8Encoding($true)))
     } catch { throw "No se puede escribir el registro DISM en $directory. $($_.Exception.Message)" }
     if ($null -ne $Shared) {
@@ -273,8 +274,12 @@ function Invoke-IsoInfoProcess {
                     if (-not $process.WaitForExit(3000)) { throw 'El sistema no confirmó la terminación del proceso.' }
                 }
             } catch {
-                $stopError = "No se pudo detener el proceso propio PID $($process.Id). $($_.Exception.Message)"
-                if ($null -ne $Shared) { $Shared.UnstoppedProcessId = $process.Id }
+                $alreadyExited = $false
+                try { $alreadyExited = $process.HasExited } catch {}
+                if (-not $alreadyExited) {
+                    $stopError = "No se pudo detener el proceso propio PID $($process.Id). $($_.Exception.Message)"
+                    if ($null -ne $Shared) { $Shared.UnstoppedProcessId = $process.Id }
+                }
             }
         }
         $clock.Stop()
@@ -346,7 +351,7 @@ function Get-IsoInfoDismActivityOffset {
     $travel = [math]::Max(0, $TrackWidth - $SegmentWidth)
     if ($travel -le 0) { return 0 }
     # Recorrido de ida y vuelta de 2,4 s. El segmento permanece dentro de la barra.
-    $phase = ([math]::Max(0, $ElapsedMilliseconds) % 2400.0) / 1200.0
+    $phase = ([math]::Max(0.0, [double]$ElapsedMilliseconds) % 2400.0) / 1200.0
     if ($phase -gt 1) { $phase = 2 - $phase }
     return [int][math]::Round($travel * $phase)
 }
@@ -391,15 +396,8 @@ function Get-IsoInfoDismActivityView {
 
 function Invoke-IsoInfoDirectDismRead {
     param([hashtable]$Parameters, $Shared)
-    # La lectura básica conserva su consulta en el runspace y su cancelación cooperativa.
-    $id = Start-IsoInfoDismActivity $Shared (Get-IsoInfoDismActivityName 'Get-WindowsImage' $Parameters)
-    $outcome = 'Error'
-    try {
-        $result = @(Get-WindowsImage @Parameters -LogPath $Shared.LogPath -ErrorAction Stop)
-        $outcome = 'Finalizada'
-        foreach ($item in $result) { $item }
-    } catch { $outcome = Get-IsoInfoDismActivityOutcome $_; throw }
-    finally { Stop-IsoInfoDismActivity $Shared $id $outcome }
+    # Delegar al proceso hijo controlado para garantizar timeout y cancelación cooperativa real sin bloquear el cierre.
+    Invoke-IsoInfoDismTask -Command 'Get-WindowsImage' -Parameters $Parameters -Shared $Shared -TimeoutSeconds 300
 }
 
 
@@ -597,7 +595,7 @@ function Close-IsoInfoMountSession {
                 Write-IsoInfoDiagnostic $Shared "Confirmación de desmontaje pendiente: $lastReason"
             }
             if ($Shared.UnstoppedProcessId) { throw "La consulta PID $($Shared.UnstoppedProcessId) podría seguir activa. Se conserva la ruta." }
-            $remainingMs = [int][math]::Max(0,($ConfirmationTimeoutSeconds - $clock.Elapsed.TotalSeconds) * 1000)
+            $remainingMs = [int][math]::Max(0.0, ([double]($ConfirmationTimeoutSeconds - $clock.Elapsed.TotalSeconds) * 1000.0))
             if ($remainingMs -gt 0) { Start-Sleep -Milliseconds ([math]::Min($PollMilliseconds,$remainingMs)) }
         }
         $clock.Stop()
@@ -605,7 +603,23 @@ function Close-IsoInfoMountSession {
             $detail = if ($unmountError) { " Comando de desmontaje: $unmountError" } else { '' }
             throw "No se confirmó un montaje ausente y una carpeta vacía dentro de $ConfirmationTimeoutSeconds s. $lastReason$detail"
         }
-        try { [IO.Directory]::Delete($Session.ScratchPath, $false) } catch {}
+        try {
+            if ([IO.Directory]::Exists($Session.ScratchPath)) {
+                $scratchAttr = [IO.File]::GetAttributes($Session.ScratchPath)
+                if (($scratchAttr -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                    Remove-Item -LiteralPath $Session.ScratchPath -Recurse -Force -ErrorAction Stop
+                }
+            }
+        } catch {
+            Write-IsoInfoDiagnostic $Shared "No se pudo eliminar la carpeta temporal Scratch '$($Session.ScratchPath)': $($_.Exception.Message)"
+        }
+        try {
+            if (-not [IO.Directory]::Exists($path) -and [IO.Directory]::Exists($Session.Folder)) {
+                [IO.Directory]::Delete($Session.Folder, $false)
+            }
+        } catch {
+            Write-IsoInfoDiagnostic $Shared "No se pudo eliminar la carpeta de sesión '$($Session.Folder)': $($_.Exception.Message)"
+        }
         if ($unmountError) { Write-IsoInfoDiagnostic $Shared "Liberación confirmada tras el aviso del comando: $unmountError" }
         Write-IsoInfoDiagnostic $Shared 'Montaje liberado: dos consultas de DISM sin esa ruta y carpeta vacía o ausente. No se modificaron otros montajes.'
     } catch {
@@ -662,7 +676,7 @@ function Get-IsoInfoOfflineVersion {
         if ($null -ne $key) { $key.Dispose() }
         if ($null -ne $rootKey) { $rootKey.Dispose() }
         if ($loaded) {
-            try { $null = Invoke-IsoInfoNative 'reg.exe' @('unload', "HKLM\$keyName") -IgnoreCancellation; $loaded = $false }
+            try { $null = Invoke-IsoInfoNative 'reg.exe' @('unload', "HKLM\$keyName") -Shared $Shared -IgnoreCancellation; $loaded = $false }
             catch { throw "No se pudo liberar HKLM\$keyName. Copia temporal conservada en $folder. $($_.Exception.Message)" }
         } elseif ($attempted) {
             # Una carga fallida no autoriza borrar una copia que pudiera seguir abierta.
@@ -671,7 +685,7 @@ function Get-IsoInfoOfflineVersion {
                 $existing = $probe.OpenSubKey($keyName, $false)
                 if ($null -ne $existing) {
                     $existing.Dispose()
-                    try { $null = Invoke-IsoInfoNative 'reg.exe' @('unload', "HKLM\$keyName") -IgnoreCancellation }
+                    try { $null = Invoke-IsoInfoNative 'reg.exe' @('unload', "HKLM\$keyName") -Shared $Shared -IgnoreCancellation }
                     catch { $loaded = $true; throw "Revisa HKLM\$keyName y la copia $folder. $($_.Exception.Message)" }
                 }
             } finally { $probe.Dispose() }
@@ -955,7 +969,6 @@ function Invoke-IsoInfoRead {
     $ErrorActionPreference = 'Stop'
     $done = 0; $failures = 0; $total = 0; $outcome = 'Completo'; $fatal = ''
     try {
-        Import-Module Dism -ErrorAction Stop
         if ($Shared.CancelRequested) { $outcome = 'Cancelado'; return }
         $stamp = Get-IsoInfoFileStamp $Request.Path
         if ($null -ne $Request.ExpectedStamp -and
@@ -997,6 +1010,9 @@ function Invoke-IsoInfoRead {
                         $row.DefaultLanguageStatus = $languageData.Status; $row.Languages = @($languageData.Languages); $row.Language = $languageData.Text
                     } catch { $row.DefaultLanguageStatus = 'No confirmado: ' + $_.Exception.Message }
                 }
+            } catch [OperationCanceledException] {
+                $outcome = 'Cancelado'
+                break
             } catch {
                 $failures++
                 $row = New-IsoInfoRow -Summary $summary -Status 'Error' -Message $_.Exception.Message
@@ -1006,10 +1022,17 @@ function Invoke-IsoInfoRead {
         }
         if ($failures -gt 0 -and $outcome -eq 'Completo') { $outcome = 'Con errores' }
         if ($total -eq 0 -and $outcome -eq 'Completo') { $outcome = 'Sin índices' }
-        $after = Get-IsoInfoFileStamp $stamp.Path
-        if ($stamp.SizeBytes -ne $after.SizeBytes -or $stamp.ModifiedUtc -ne $after.ModifiedUtc) {
-            throw 'El archivo cambió durante la lectura. Los resultados deben volver a leerse.'
+        if ($outcome -ne 'Cancelado') {
+            $after = Get-IsoInfoFileStamp $stamp.Path
+            if ($stamp.SizeBytes -ne $after.SizeBytes -or $stamp.ModifiedUtc -ne $after.ModifiedUtc) {
+                throw 'El archivo cambió durante la lectura. Los resultados deben volver a leerse.'
+            }
         }
+    } catch [OperationCanceledException] {
+        $outcome = 'Cancelado'; $fatal = $_.Exception.Message
+    } catch [TimeoutException] {
+        $outcome = 'Tiempo agotado'; $fatal = $_.Exception.Message
+        Send-IsoInfoEvent $Shared 'Error' $fatal
     } catch {
         $outcome = 'Error'; $fatal = $_.Exception.Message
         Send-IsoInfoEvent $Shared 'Error' $fatal
@@ -1097,15 +1120,15 @@ function Write-IsoInfoReport {
             }
             $safe = foreach ($row in $rows) {
                 $props = [ordered]@{ Reporte = $Report.Title; FechaAnalisisUTC = $Report.AnalysisUtc; Equipo = $Report.ComputerName; VersionIsoCore = $Report.ApplicationVersion; FechaExportacionUTC = $Report.ExportedUtc }
+                foreach ($name in @($props.Keys)) {
+                    $v = $props[$name]
+                    if ($v -is [string] -and $v -match '^[\s]*[=+@-]|^[\t\r\n]') { $props[$name] = "'" + $v }
+                }
                 foreach ($p in $row.PSObject.Properties) {
                     $v = $p.Value
                     # Evitar que nombres/metadatos de una imagen se ejecuten como fórmulas en Excel.
                     if ($v -is [string] -and $v -match '^[\s]*[=+@-]|^[\t\r\n]') { $v = "'" + $v }
                     $props[$p.Name] = $v
-                }
-                foreach ($name in @($props.Keys)) {
-                    $v = $props[$name]
-                    if ($v -is [string] -and $v -match '^[\s]*[=+@-]|^[\t\r\n]') { $props[$name] = "'" + $v }
                 }
                 [pscustomobject]$props
             }
@@ -1130,7 +1153,7 @@ function Write-IsoInfoReport {
                 foreach ($name in $names) { [void]$builder.Append('<td>' + [Net.WebUtility]::HtmlEncode([string]$row.$name) + '</td>') }
                 [void]$builder.Append('</tr>')
             }
-            [void]$builder.Append('</tbody></table></div><footer>IsoCore 1.3.8 · ' + [Net.WebUtility]::HtmlEncode([string]$Report.ExportedUtc) + '</footer></html>')
+            [void]$builder.Append('</tbody></table></div><footer>IsoCore ' + [Net.WebUtility]::HtmlEncode([string]$Report.ApplicationVersion) + ' · ' + [Net.WebUtility]::HtmlEncode([string]$Report.ExportedUtc) + '</footer></html>')
             $content = $builder.ToString()
         }
         default { throw 'Usa una extensión .csv, .html o .json.' }
@@ -1219,9 +1242,9 @@ function Select-IsoInfoRows {
 }
 
 function New-IsoInfoReport {
-    param([string]$Title, [string]$Summary, [object[]]$Rows, $Sources = @(), [string]$AnalysisUtc = '')
+    param([string]$Title, [string]$Summary, [object[]]$Rows, $Sources = @(), [string]$AnalysisUtc = '', [string]$AppVersion = '1.3.5')
     $times = @($Rows | ForEach-Object { Get-IsoInfoProperty $_ @('LeidoUTC'); Get-IsoInfoProperty $_ @('AdvancedReadUtc'); Get-IsoInfoProperty $_ @('VerifiedUtc') } | Where-Object { $_ } | Sort-Object)
-    [pscustomobject][ordered]@{ SchemaVersion = 2; ApplicationVersion = '1.3.8'; Title = $Title; Summary = $Summary;
+    [pscustomobject][ordered]@{ SchemaVersion = 2; ApplicationVersion = $AppVersion; Title = $Title; Summary = $Summary;
         AnalysisUtc = $(if ($AnalysisUtc) { $AnalysisUtc } elseif ($times.Count) { $times[-1] } else { '' }); ComputerName = [Environment]::MachineName;
         ExportedUtc = [datetime]::UtcNow.ToString('o'); Sources = @($Sources); Rows = @($Rows) }
 }
@@ -1230,13 +1253,15 @@ function Show-IsoInfoReport {
     param($Owner, $Palette, $Report, [string[]]$Columns, [string[]]$Labels)
     $saveCommand = Get-Command Write-IsoInfoReport
     $window = New-Object System.Windows.Forms.Form
+    $windowFont = $null
     try {
         $window.Text = $Report.Title
         $window.StartPosition = 'CenterParent'
         $window.ClientSize = New-Object Drawing.Size(980, 540)
         $window.MinimumSize = New-Object Drawing.Size(720, 440)
         $window.BackColor = $Palette.Background; $window.ForeColor = $Palette.Text
-        $window.Font = New-Object Drawing.Font('Segoe UI', 9)
+        $windowFont = New-Object Drawing.Font('Segoe UI', 9)
+        $window.Font = $windowFont
         $layout = New-Object System.Windows.Forms.TableLayoutPanel
         $layout.Dock = 'Fill'; $layout.Padding = New-Object System.Windows.Forms.Padding(12)
         $layout.ColumnCount = 1; $layout.RowCount = 4
@@ -1290,7 +1315,10 @@ function Show-IsoInfoReport {
         [void]$layout.Controls.Add($summaryBox,0,0); [void]$layout.Controls.Add($grid,0,1); [void]$layout.Controls.Add($valueBox,0,2); [void]$layout.Controls.Add($buttons,0,3)
         [void]$window.Controls.Add($layout)
         [void]$window.ShowDialog($Owner)
-    } finally { $window.Dispose() }
+    } finally {
+        $window.Dispose()
+        if ($null -ne $windowFont) { try { $windowFont.Dispose() } catch {} }
+    }
 }
 
 function Get-IsoInfoDriveRoots {
@@ -1356,7 +1384,7 @@ function Get-IsoInfoSourceDrives {
 
 function New-IsoCoreImageInfoTab {
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Palette, [scriptblock]$LogAction, [string]$LogDirectory)
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Palette, [scriptblock]$LogAction, [string]$LogDirectory, [string]$AppVersion = '1.3.5')
     $ErrorActionPreference = 'Stop'
     $modulePath = $script:IsoInfoModulePath
     # CommandInfo mantiene el ámbito del módulo al ejecutarse eventos GetNewClosure.
@@ -1365,7 +1393,7 @@ function New-IsoCoreImageInfoTab {
         'Get-IsoInfoTableRows','Write-IsoInfoReport','New-IsoInfoReport','Show-IsoInfoReport','Get-IsoInfoSourceDrives','Get-IsoInfoDismActivityView','Get-IsoInfoDismActivityOffset')) {
         $api[$command] = Get-Command $command -CommandType Function
     }
-    $tab = $null; $tip = $null; $timer = $null
+    $tab = $null; $tip = $null; $timer = $null; $titleFont = $null; $listFont = $null
     $state = @{ Busy = $false; Closing = $false; CloseRequested = $false; Muting = $false; Polling = $false;
         A = $null; B = $null; PowerShell = $null; Runspace = $null; Handle = $null; Shared = $null;
         Request = $null; Final = $null; Candidates = @(); AutoRead = $null; Sort = 'Index'; Descending = $false;
@@ -1407,7 +1435,8 @@ function New-IsoCoreImageInfoTab {
             return $flow
         }
         $title = & $newLabel 'Información de imágenes Windows'
-        $title.Font = New-Object Drawing.Font('Segoe UI',14,[Drawing.FontStyle]::Bold)
+        $titleFont = New-Object Drawing.Font('Segoe UI',14,[Drawing.FontStyle]::Bold)
+        $title.Font = $titleFont
         $title.ForeColor = $Palette.Cyan
         [void]$root.Controls.Add($title,0,0)
 
@@ -1480,7 +1509,9 @@ function New-IsoCoreImageInfoTab {
         $list = New-Object System.Windows.Forms.ListView
         $list.Name = 'ImageInfoList'; $list.Dock = 'Fill'; $list.View = 'Details'; $list.FullRowSelect = $true
         $list.GridLines = $true; $list.MultiSelect = $true; $list.HideSelection = $false; $list.ShowItemToolTips = $true
-        $list.BackColor = $Palette.Panel; $list.ForeColor = $Palette.Text; $list.Font = New-Object Drawing.Font('Segoe UI',9)
+        $list.BackColor = $Palette.Panel; $list.ForeColor = $Palette.Text
+        $listFont = New-Object Drawing.Font('Segoe UI',9)
+        $list.Font = $listFont
         $columnKeys = @('Index','Name','Status','SizeBytes','Architecture','Version','Build','Revision','Modified','Language','EditionID','DefaultLanguage','DisplayVersion','ServicingStackVersion','CumulativeUpdateVersion','VerificationState','DescriptionShort')
         foreach ($column in @(@('Ind.',48),@('Nombre',205),@('Estado',88),@('Sin comprimir',112),@('Arq.',60),
             @('Versión',126),@('Compilación',85),@('Revisión',73),@('Modificado',145),@('Idiomas',195),@('EditionID',120),@('Idioma pred.',110),@('DisplayVersion',110),@('SSU instalada',115),@('Acumulativa',115),@('Verificación',205),@('Descripción corta',300))) {
@@ -1667,12 +1698,12 @@ function New-IsoCoreImageInfoTab {
         $actions.Start = {
             param($Request)
             if ($state.Busy -or $state.Closing) { return }
-            $state.Request = $Request; $state.Final = $null; $state.Fatal = ''; $state.Current = ''; $state.AutoRead = $null
+            $state.Request = $Request; $state.Final = $null; $state.Fatal = ''; $state.Current = ''; $state.AutoRead = $null; $state.CloseRequested = $false
             $state.Done = 0; $state.Total = if ($Request.Operation -in @('Advanced','Inventory')) { 5 } else { 0 }; $state.Failures = 0
             $state.Clock = [Diagnostics.Stopwatch]::StartNew(); $state.StageClock = [Diagnostics.Stopwatch]::StartNew(); $state.LastHeartbeat = 0
             $state.DiagnosticPath = ''
             $progress.Value = 0; $progress.Style = 'Continuous'; $percent.Text = 'Preparando...'
-            $state.Shared = [hashtable]::Synchronized(@{ CancelRequested = $false; InCleanup = $false; ProcessInterrupted = $false; DismActivity = $null; LogDirectory = $LogDirectory; Events = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]') })
+            $state.Shared = [hashtable]::Synchronized(@{ CancelRequested = $false; InCleanup = $false; ProcessInterrupted = $false; DismActivity = $null; LogDirectory = $LogDirectory; AppVersion = $AppVersion; Events = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]') })
             $state.Busy = $true
             & $actions.Activity
             & $actions.Controls
@@ -1754,7 +1785,7 @@ function New-IsoCoreImageInfoTab {
             if ($state.A.Error -or $state.B.Error) { $summary += "`r`nErrores: $($state.A.Error) $($state.B.Error)" }
             # Contexto también en cada fila para que el CSV sea autosuficiente.
             $rows = @($rows | Select-Object *, @{n='ArchivoA';e={$state.A.Path}}, @{n='ArchivoB';e={$state.B.Path}}, @{n='EstadoA';e={$state.A.State}}, @{n='EstadoB';e={$state.B.State}})
-            & $api['New-IsoInfoReport'] 'Comparación de imágenes — IsoCore' $summary $rows @($state.A.Stamp,$state.B.Stamp) (@($state.A.ReadAtUtc,$state.B.ReadAtUtc) | Sort-Object | Select-Object -Last 1)
+            & $api['New-IsoInfoReport'] 'Comparación de imágenes — IsoCore' $summary $rows @($state.A.Stamp,$state.B.Stamp) (@($state.A.ReadAtUtc,$state.B.ReadAtUtc) | Sort-Object | Select-Object -Last 1) $AppVersion
         }.GetNewClosure()
         $actions.ShowComparison = {
             $report = & $actions.ComparisonReport
@@ -1833,6 +1864,8 @@ function New-IsoCoreImageInfoTab {
                         & $actions.Release
                         try { $state.Timer.Dispose() } catch {}
                         try { $tip.Dispose() } catch {}
+                        if ($null -ne $titleFont) { try { $titleFont.Dispose() } catch {} }
+                        if ($null -ne $listFont) { try { $listFont.Dispose() } catch {} }
                     }
                     return
                 }
@@ -1861,7 +1894,7 @@ function New-IsoCoreImageInfoTab {
                     $categorySummary = ($state.Inventory.Categories | ForEach-Object { "$($_.Category): $($_.Count) elementos$(if ($_.Error) { ' — Error: ' + $_.Error })" }) -join '; '
                     $inventorySummary = "Archivo: $($request.Path) | Índice: $($request.Index)`r`nEstado: $outcome. $categorySummary`r`n$($state.Fatal)"
                     $inventoryRows = @($state.Inventory.Rows | Select-Object *, @{n='Archivo';e={$request.Path}}, @{n='Indice';e={$request.Index}}, @{n='EstadoInventario';e={$outcome}})
-                    $state.InventoryResult = & $api['New-IsoInfoReport'] 'Inventario WIM — IsoCore' $inventorySummary $inventoryRows @($request.ExpectedStamp) ([datetime]::UtcNow.ToString('o'))
+                    $state.InventoryResult = & $api['New-IsoInfoReport'] 'Inventario WIM — IsoCore' $inventorySummary $inventoryRows @($request.ExpectedStamp) ([datetime]::UtcNow.ToString('o')) $AppVersion
                 }
                 if ($request.Operation -eq 'Verify' -and $null -eq $state.Verification) {
                     $reason = if ($state.Fatal) { $state.Fatal } else { 'La consulta terminó sin un resultado de verificación.' }
@@ -1874,7 +1907,7 @@ function New-IsoCoreImageInfoTab {
                     $v = $state.Verification
                     $verifyRows = @($v.Rows | Select-Object *, @{n='Archivo';e={$request.Path}}, @{n='EstadoVerificacion';e={$v.Outcome}}, @{n='VerifiedUtc';e={$v.VerifiedUtc}})
                     $verifySummary = "Archivo: $($request.Path)`r`n$($v.Summary)`r`n$($v.Method)`r`n$($v.Scope)`r`n$($v.Error)"
-                    $state.VerificationResult = & $api['New-IsoInfoReport'] 'Verificación DISM — IsoCore' $verifySummary $verifyRows @($request.ExpectedStamp) $v.VerifiedUtc
+                    $state.VerificationResult = & $api['New-IsoInfoReport'] 'Verificación DISM — IsoCore' $verifySummary $verifyRows @($request.ExpectedStamp) $v.VerifiedUtc $AppVersion
                 }
                 $auto = $state.AutoRead
                 & $actions.Release
@@ -1971,7 +2004,7 @@ function New-IsoCoreImageInfoTab {
                     $rows += [pscustomobject]@{ Campo = $prop.Name; Valor = $(if ($null -eq $prop.Value -or [string]$prop.Value -eq '') { 'No disponible' } else { [string]$prop.Value }) }
                 }
             }
-            $report = & $api['New-IsoInfoReport'] "Detalles — $($row.Name)" "Índice $($row.Index) | $($row.Status) | Lectura: $($state.A.State)" $rows @($state.A.Stamp) $(if ($row.AdvancedReadUtc) { $row.AdvancedReadUtc } else { $state.A.ReadAtUtc })
+            $report = & $api['New-IsoInfoReport'] "Detalles — $($row.Name)" "Índice $($row.Index) | $($row.Status) | Lectura: $($state.A.State)" $rows @($state.A.Stamp) $(if ($row.AdvancedReadUtc) { $row.AdvancedReadUtc } else { $state.A.ReadAtUtc }) $AppVersion
             & $api['Show-IsoInfoReport'] $tab.FindForm() $Palette $report @('Campo','Valor') @('Campo','Valor')
         }.GetNewClosure()
 
@@ -1988,14 +2021,22 @@ function New-IsoCoreImageInfoTab {
             } catch { & $actions.Status "No se pudo abrir el diagnóstico: $($_.Exception.Message)" 'Warning' }
         }.GetNewClosure())
         $refresh.Add_Click({ & $actions.RefreshDrives }.GetNewClosure())
-        $clear.Add_Click({ if (-not $state.Busy) { $path.Clear(); & $actions.Reset; & $actions.Status 'Listo. Selecciona una imagen.' } }.GetNewClosure())
+        $clear.Add_Click({
+            if (-not $state.Busy) {
+                $state.Muting = $true
+                try { $path.Clear() } finally { $state.Muting = $false }
+                & $actions.Reset; & $actions.Status 'Listo. Selecciona una imagen.'
+            }
+        }.GetNewClosure())
         $retry.Add_Click({ if ($null -ne $state.A) { & $actions.ReadImage $state.A.Path 'A' $true } }.GetNewClosure())
         $search.Add_TextChanged({ if (-not $state.Muting) { & $actions.Render } }.GetNewClosure())
         $archFilter.Add_SelectedIndexChanged({ if (-not $state.Muting) { & $actions.Render } }.GetNewClosure())
         $langFilter.Add_SelectedIndexChanged({ if (-not $state.Muting) { & $actions.Render } }.GetNewClosure())
         $drive.Add_SelectedIndexChanged({
             if ($state.Muting -or $state.Busy -or $null -eq $drive.SelectedItem) { return }
-            $path.Text = $drive.SelectedItem.Path; & $actions.Reset
+            $state.Muting = $true
+            try { $path.Text = $drive.SelectedItem.Path } finally { $state.Muting = $false }
+            & $actions.Reset
             if ($drive.SelectedItem.Ready -eq $false) {
                 & $actions.Status 'La unidad no tiene un medio disponible. Inserta un CD/DVD y pulsa Actualizar unidades.'
                 return
@@ -2010,14 +2051,22 @@ function New-IsoCoreImageInfoTab {
             $dialog = New-Object System.Windows.Forms.OpenFileDialog
             try {
                 $dialog.Filter = 'Imágenes Windows (*.wim;*.esd)|*.wim;*.esd'; $dialog.Title = 'Seleccionar imagen WIM o ESD'
-                if ($dialog.ShowDialog($tab.FindForm()) -eq 'OK') { $path.Text = $dialog.FileName; & $actions.Reset; & $actions.Discover }
+                if ($dialog.ShowDialog($tab.FindForm()) -eq 'OK') {
+                    $state.Muting = $true
+                    try { $path.Text = $dialog.FileName } finally { $state.Muting = $false }
+                    & $actions.Reset; & $actions.Discover
+                }
             } finally { $dialog.Dispose() }
         }.GetNewClosure())
         $browseFolder.Add_Click({
             $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
             try {
                 $dialog.Description = 'Buscar WIM/ESD en esta carpeta y en su subcarpeta sources.'
-                if ($dialog.ShowDialog($tab.FindForm()) -eq 'OK') { $path.Text = $dialog.SelectedPath; & $actions.Reset; & $actions.Discover }
+                if ($dialog.ShowDialog($tab.FindForm()) -eq 'OK') {
+                    $state.Muting = $true
+                    try { $path.Text = $dialog.SelectedPath } finally { $state.Muting = $false }
+                    & $actions.Reset; & $actions.Discover
+                }
             } finally { $dialog.Dispose() }
         }.GetNewClosure())
         $list.Add_SelectedIndexChanged({ & $actions.Controls }.GetNewClosure())
@@ -2069,7 +2118,7 @@ function New-IsoCoreImageInfoTab {
                 if ($dialog.ShowDialog($tab.FindForm()) -eq 'OK') {
                     $rows = @(& $api['Get-IsoInfoTableRows'] $state.A)
                     $summary = "Archivo: $($state.A.Path)`r`nEstado: $($state.A.State). $($state.A.Rows.Count) índices.`r`n$($state.A.Error)"
-                    $report = & $api['New-IsoInfoReport'] 'Información WIM / ESD — IsoCore' $summary $rows @($state.A.Stamp)
+                    $report = & $api['New-IsoInfoReport'] 'Información WIM / ESD — IsoCore' $summary $rows @($state.A.Stamp) '' $AppVersion
                     & $api['Write-IsoInfoReport'] $dialog.FileName $report
                     & $actions.Status "Exportado: $($dialog.FileName)" 'Success'
                 }
@@ -2101,6 +2150,8 @@ function New-IsoCoreImageInfoTab {
             & $actions.Release
             try { $state.Timer.Dispose() } catch {}
             try { $tip.Dispose() } catch {}
+            if ($null -ne $titleFont) { try { $titleFont.Dispose() } catch {} }
+            if ($null -ne $listFont) { try { $listFont.Dispose() } catch {} }
         }.GetNewClosure()
         $tab.Tag = [pscustomobject]@{ Cleanup = $actions.Cleanup; CanClose = $actions.CanClose }
         $tab.Add_Disposed({ & $actions.Cleanup }.GetNewClosure())
@@ -2112,6 +2163,8 @@ function New-IsoCoreImageInfoTab {
         if ($null -ne $timer) { try { $timer.Dispose() } catch {} }
         if ($null -ne $tip) { try { $tip.Dispose() } catch {} }
         if ($null -ne $tab) { try { $tab.Dispose() } catch {} }
+        if ($null -ne $titleFont) { try { $titleFont.Dispose() } catch {} }
+        if ($null -ne $listFont) { try { $listFont.Dispose() } catch {} }
         throw
     }
 }
